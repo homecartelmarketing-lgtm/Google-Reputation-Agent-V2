@@ -1,0 +1,94 @@
+# Runtime shape. Everything here is hot-read on every command.
+
+db_path: gmap_reviews.db
+profiles_dir: profiles          # one persistent browser profile per account
+artifacts_dir: artifacts        # failure screenshots + dom dumps
+
+headless: false
+browser_channel: chrome         # "chrome" | "msedge" | null for bundled chromium
+locale: en-US
+timezone_id: auto               # auto = pinned per profile (Asia/Manila here);
+                                # the profile's zone must match its exit IP
+
+# ---------------------------------------------------------------- rotation
+# per_target   -> every account hits target #1, then target #2 (review farming)
+# round_robin  -> account1/target1, account2/target2, account1/target3
+rotation: per_target
+
+# How many reviews one place should end up with. 0 = as many as you have accounts.
+reviews_per_target: 0
+
+# One post per account per run, then hand off to the next account.
+one_review_per_account_per_run: true
+
+# ---------------------------------------------------------------- comment source
+comment_source: llm             # llm | template
+                                # template = use targets.comment as written
+                                # llm      = call the model per post, template is the fallback
+
+llm:
+  base_url: https://dashscope-intl.aliyuncs.com/compatible-mode/v1
+  model: qwen-plus              # overridden by LLM_MODEL in .env
+  api_key_env: DASHSCOPE_API_KEY
+  temperature: 0.95
+  top_p: 0.9
+  max_tokens: 400
+  timeout_s: 60
+  retries: 2
+  language: en
+  min_words: 16
+  max_words: 55
+  avoid_duplicates: true
+  avoid_window: 40              # how many prior bodies per target to feed back as "don't repeat"
+
+# ---------------------------------------------------------------- pacing
+delay_between_accounts: [20, 55]
+delay_between_reviews: [25, 70]
+pre_submit_pause: [2.5, 6.0]
+
+type_delay_ms: [35, 95]
+type_chunk_pause: [0, 0.35]
+
+# Hard rails per run.
+max_reviews_per_account_per_run: 5
+account_cooldown_hours: 12
+
+# ---------------------------------------------------------------- timeouts
+nav_timeout_ms: 45000
+element_timeout_ms: 20000
+post_verify_timeout_ms: 25000
+
+login_wait_seconds: 300
+screenshot_on_failure: true
+
+# ---------------------------------------------------------------- proxies
+# One IP carrying every sign-in links the accounts to each other. Put a sticky
+# proxy per account in proxies.csv and switch this on.
+use_proxies: false
+proxy_file: proxies.csv
+
+# ---------------------------------------------------------------- bootstrap
+# Onboarding order: create profile -> warm -> sign in -> verify.
+# Spacing is the part that matters when the batch is large: one IP must never
+# show a burst of sign-ins.
+bootstrap_warm_minutes: 10
+bootstrap_spacing_s: 420         # 7 min between sign-ins = ~8 accounts/hour
+bootstrap_skip_live: true
+
+# ---------------------------------------------------------------- captcha
+# Off by default. `gmrev warm` is free and removes most of these; a solver API
+# is for unattended runs where nobody is watching the window.
+captcha:
+  enabled: false
+  provider: 2captcha            # 2captcha | rucaptcha | capsolver
+  api_key_env: CAPTCHA_API_KEY  # put the key in .env, never here
+  kind: auto                    # auto | recaptcha_v2 | recaptcha_v3 | hcaptcha
+  click_checkbox: true          # free attempt: real mouse click on the box
+  timeout_s: 240                # wall clock for one token
+  poll_interval_s: 5
+  max_attempts: 2               # per captcha encounter, then hand to a human
+  # 2captcha family
+  submit_url: https://2captcha.com/in.php
+  result_url: https://2captcha.com/res.php
+  # capsolver
+  base_url: https://api.capsolver.com

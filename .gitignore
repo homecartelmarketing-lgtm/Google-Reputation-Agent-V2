@@ -1,0 +1,21 @@
+# Secrets and credentials
+.env
+.env.*
+accounts.csv
+_acct*.csv
+proxies.csv
+targets.csv
+
+# Runtime browser profiles, state, database, and artifacts
+profiles/
+state/
+artifacts/
+*.db
+*.db-journal
+*.sqlite*
+
+# Python bytecode and virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/

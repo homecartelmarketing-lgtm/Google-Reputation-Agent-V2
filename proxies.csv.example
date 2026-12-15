@@ -1,0 +1,9 @@
+label,server,username,password
+# One sticky proxy per account. Copy this file to proxies.csv and fill it in.
+# Then set use_proxies: true in config.yaml.
+#
+# acct1,http://gate.provider.com:8000,user1,pass1
+# acct2,http://gate.provider.com:8001,user2,pass2
+#
+# server takes a full scheme: http:// https:// socks5://
+# Labels not listed here run on the host IP.
