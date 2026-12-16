@@ -47,9 +47,24 @@ CREATE TABLE IF NOT EXISTS bodies (
     created_at  TEXT    NOT NULL
 );
 
+-- One row per planned review, with the wall-clock moment it may fire.
+-- run_at is local naive time, which is what the operator reads and what the
+-- due check compares against datetime.now().
+CREATE TABLE IF NOT EXISTS schedule (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id  INTEGER NOT NULL REFERENCES accounts(id),
+    target_id   INTEGER NOT NULL REFERENCES targets(id),
+    run_at      TEXT    NOT NULL,
+    status      TEXT    NOT NULL DEFAULT 'pending',    -- pending | posted | unknown | failed | skipped | cancelled
+    detail      TEXT,
+    created_at  TEXT    NOT NULL,
+    UNIQUE (account_id, target_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_jobs_account  ON jobs(account_id);
 CREATE INDEX IF NOT EXISTS idx_jobs_target   ON jobs(target_id);
 CREATE INDEX IF NOT EXISTS idx_bodies_target ON bodies(target_id);
+CREATE INDEX IF NOT EXISTS idx_schedule_due  ON schedule(status, run_at);
 """
 
 
@@ -73,6 +88,17 @@ class Target:
     rating: int
     comment: str
     status: str
+    created_at: str
+
+
+@dataclass
+class ScheduledJob:
+    id: int
+    account_id: int
+    target_id: int
+    run_at: str          # local naive ISO, e.g. 2026-12-18T20:41:00
+    status: str
+    detail: str | None
     created_at: str
 
 
@@ -226,3 +252,63 @@ class Store:
             (target_id, limit),
         ).fetchall()
         return [r["body"] for r in rows]
+
+    # ---------------- schedule ----------------
+
+    def add_schedule(self, account_id: int, target_id: int, run_at: str) -> int:
+        cur = self.conn.execute(
+            "INSERT INTO schedule (account_id, target_id, run_at, created_at)"
+            " VALUES (?, ?, ?, ?)"
+            " ON CONFLICT(account_id, target_id) DO UPDATE SET"
+            "   run_at = excluded.run_at,"
+            "   status = 'pending',"
+            "   detail = NULL",
+            (account_id, target_id, run_at, _now()),
+        )
+        self.conn.commit()
+        if cur.lastrowid:
+            return int(cur.lastrowid)
+        row = self.conn.execute(
+            "SELECT id FROM schedule WHERE account_id = ? AND target_id = ?",
+            (account_id, target_id),
+        ).fetchone()
+        return int(row["id"]) if row else 0
+
+    def list_schedule(self, only_pending: bool = True) -> list[ScheduledJob]:
+        sql = "SELECT * FROM schedule"
+        if only_pending:
+            sql += " WHERE status = 'pending'"
+        sql += " ORDER BY run_at, id"
+        return [ScheduledJob(**dict(r)) for r in self.conn.execute(sql).fetchall()]
+
+    def due_schedule(self, now: str | None = None) -> list[ScheduledJob]:
+        stamp = now or datetime.now().isoformat(timespec="seconds")
+        rows = self.conn.execute(
+            "SELECT * FROM schedule WHERE status = 'pending' AND run_at <= ?"
+            " ORDER BY run_at, id",
+            (stamp,),
+        ).fetchall()
+        return [ScheduledJob(**dict(r)) for r in rows]
+
+    def next_schedule_at(self) -> str | None:
+        row = self.conn.execute(
+            "SELECT run_at FROM schedule WHERE status = 'pending'"
+            " ORDER BY run_at LIMIT 1"
+        ).fetchone()
+        return str(row["run_at"]) if row else None
+
+    def set_schedule_status(self, job_id: int, status: str,
+                            detail: str | None = None) -> None:
+        self.conn.execute(
+            "UPDATE schedule SET status = ?, detail = ? WHERE id = ?",
+            (status, detail, job_id),
+        )
+        self.conn.commit()
+
+    def clear_schedule(self, pending_only: bool = True) -> int:
+        sql = "DELETE FROM schedule"
+        if pending_only:
+            sql += " WHERE status = 'pending'"
+        cur = self.conn.execute(sql)
+        self.conn.commit()
+        return cur.rowcount

@@ -16,12 +16,14 @@ is retried — the rotation does not stop for one expired cookie jar.
 """
 from __future__ import annotations
 
+import random
 from dataclasses import dataclass
 from pathlib import Path
 
 from playwright.sync_api import BrowserContext
 
 from .browser import SessionExpired, browser_context
+from .proxy import describe_proxy, proxy_for
 from .config import Config
 from .db import Account, Store, Target
 from .google_login import ChallengeRequired
@@ -34,6 +36,8 @@ from .reviewer import Outcome, post_review
 class Step:
     account: Account
     target: Target
+    schedule_id: int | None = None
+    run_at: str | None = None
 
 
 # ---------------------------------------------------------------- planning
@@ -120,6 +124,14 @@ class ContextPool:
     def get(self, account: Account) -> BrowserContext:
         if account.id in self._resident:
             return self._resident[account.id][1]
+        # Fail closed: with use_proxies on, a profile with no row would sign in
+        # from the host IP and weld the account to every other host-IP account.
+        # Refusing beats leaking — the row is one line to add.
+        if self.cfg.use_proxies and proxy_for(self.cfg, Path(account.profile_dir).name) is None:
+            raise SessionExpired(
+                f"NO_PROXY {account.label}: no row in {self.cfg.proxy_file} and "
+                f"use_proxies is on — add the row, or set use_proxies: false"
+            )
         cm = browser_context(self.cfg, Path(account.profile_dir), headless=self.headless)
         ctx = cm.__enter__()
         if self.keep_open:
@@ -160,10 +172,59 @@ class ContextPool:
 # ---------------------------------------------------------------- body
 
 
+def load_comment_bank(path: Path) -> list[str]:
+    """One approved comment per line. '#' and blank lines are notes."""
+    path = Path(path)
+    if not path.exists():
+        return []
+    out: list[str] = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        out.append(line)
+    return out
+
+
+def pick_bank_body(store: Store, cfg: Config, target: Target, log) -> str | None:
+    """One approved line for this place, never a repeat on the same place.
+
+    The bodies table already holds every text posted to this target, so the
+    dedupe is a set difference — no extra state, and it survives restarts.
+    A place that has burned through the whole file gets no review rather than
+    a duplicate, because a repeated body across accounts is the clearest
+    fingerprint there is.
+    """
+    bank = load_comment_bank(cfg.comment_bank_path)
+    if not bank:
+        log(f"    comment bank empty or missing: {cfg.comment_bank_path}")
+        return None
+
+    seen = {b.strip() for b in store.recent_bodies(target.id, max(40, len(bank) * 2))}
+    fresh = [b for b in bank if b.strip() not in seen]
+    if not fresh:
+        log(f"    bank exhausted for target #{target.id} "
+            f"({len(bank)} approved lines already used)")
+        return None
+
+    body = random.choice(fresh)
+    log(f"    bank: {len(fresh)}/{len(bank)} unused for target #{target.id}")
+    return body
+
+
 def make_body(store: Store, cfg: Config, target: Target, log) -> tuple[str | None, str]:
     """Returns (body, source). Calls the model when configured, falls back to
     the target's stored template so a dead API never stops the rotation."""
     avoid = store.recent_bodies(target.id, cfg.llm.avoid_window) if cfg.llm.avoid_duplicates else []
+
+    if cfg.comment_source == "bank":
+        body = pick_bank_body(store, cfg, target, log)
+        if body:
+            return body, "bank"
+        if target.comment.strip():
+            log("    fallback -> stored template")
+            return render_comment(target.comment, target.place_name), "template"
+        return None, "none"
 
     if cfg.comment_source == "llm":
         try:
@@ -192,6 +253,7 @@ def _execute(pool: ContextPool, cfg: Config, account: Account,
         return Outcome("failed", f"SESSION_DEAD {exc}")
     except Exception as exc:  # noqa: BLE001
         return Outcome("failed", f"profile: {exc.__class__.__name__}: {exc}")
+    log(f"    {describe_proxy(cfg, Path(account.profile_dir).name)}")
     return post_review(ctx, cfg, target, body, log)
 
 
@@ -245,6 +307,73 @@ def run(store: Store, cfg: Config,
         out("nothing to do — every target already has its reviews")
         return {}
 
+    return _drive(store, cfg, plan, headless=headless, keep_open=keep_open,
+                  dry_run=dry_run, passwords=passwords, out=out)
+
+
+# ---------------------------------------------------------------- scheduled run
+
+
+def due_steps(store: Store, now: str | None = None, out=print) -> list[Step]:
+    """Turn scheduled rows that are due into executable steps.
+
+    A row whose account is dead or whose target is gone is cancelled rather
+    than silently skipped — an unattended run must not leave live rows behind
+    that will wake up every sweep.
+    """
+    steps: list[Step] = []
+    targets = {t.id: t for t in store.list_targets(only_pending=False)}
+    for row in store.due_schedule(now):
+        account = store.get_account(row.account_id)
+        target = targets.get(row.target_id)
+        if not account:
+            store.set_schedule_status(row.id, "cancelled", "account row missing")
+            continue
+        if account.status != "active":
+            store.set_schedule_status(row.id, "cancelled", f"account is {account.status}")
+            out(f"  cancelled #{row.id} {account.label}: account is {account.status}")
+            continue
+        if not target:
+            store.set_schedule_status(row.id, "cancelled", "target removed")
+            continue
+        if store.job_exists(account.id, target.id):
+            store.set_schedule_status(row.id, "skipped", "already commented on target")
+            out(f"  skipped #{row.id} {account.label}: already commented on #{target.id}")
+            continue
+        steps.append(Step(account, target, schedule_id=row.id, run_at=row.run_at))
+    return steps
+
+
+def run_due(store: Store, cfg: Config,
+            headless: bool | None = None,
+            keep_open: bool | None = None,
+            dry_run: bool = False,
+            passwords: dict[str, str] | None = None,
+            now: str | None = None,
+            out=print) -> dict[str, int]:
+    """Post whatever the schedule says is due right now, oldest first."""
+    steps = due_steps(store, now, out)
+    if not steps:
+        nxt = store.next_schedule_at()
+        out(f"nothing due{' — next at ' + nxt if nxt else ' — schedule is empty'}")
+        return {}
+    return _drive(store, cfg, steps, headless=headless, keep_open=keep_open,
+                  dry_run=dry_run, passwords=passwords, out=out)
+
+
+# ---------------------------------------------------------------- execution
+
+
+def _drive(store: Store, cfg: Config, plan: list[Step],
+           headless: bool | None = None,
+           keep_open: bool | None = None,
+           dry_run: bool = False,
+           passwords: dict[str, str] | None = None,
+           out=print) -> dict[str, int]:
+
+    targets = store.list_targets(only_pending=True)
+    pool_size = len(store.list_accounts())
+
     keep_open = cfg.raw.get("keep_contexts_open", False) if keep_open is None else keep_open
     passwords = {k.lower(): v for k, v in (passwords or {}).items()}
 
@@ -255,8 +384,9 @@ def run(store: Store, cfg: Config,
     if dry_run:
         for i, step in enumerate(plan, 1):
             name = step.target.place_name or step.target.place_url
+            when = f"  [{step.run_at}]" if step.run_at else ""
             out(f"  {i:>2}. {step.account.label:<20} -> #{step.target.id} "
-                f"{step.target.rating}* {name[:56]}")
+                f"{step.target.rating}* {name[:52]}{when}")
         return {"planned": len(plan)}
 
     tally: dict[str, int] = {}
@@ -274,6 +404,9 @@ def run(store: Store, cfg: Config,
             body, source = make_body(store, cfg, target, out)
             if not body:
                 store.record_job(account.id, target.id, "failed", "no comment source")
+                if step.schedule_id:
+                    store.set_schedule_status(step.schedule_id, "failed",
+                                              "no comment source")
                 tally["failed"] = tally.get("failed", 0) + 1
                 out("    failed: no comment source (empty template, llm off or down)")
                 continue
@@ -296,6 +429,9 @@ def run(store: Store, cfg: Config,
 
             tally[outcome.status] = tally.get(outcome.status, 0) + 1
             store.record_job(account.id, target.id, outcome.status, outcome.detail)
+            if step.schedule_id:
+                store.set_schedule_status(step.schedule_id, outcome.status,
+                                          (outcome.detail or "")[:300])
 
             if outcome.status in ("posted", "unknown"):
                 store.add_body(target.id, body, account.id, source)
@@ -326,7 +462,7 @@ def run(store: Store, cfg: Config,
     for account_id, count in posted_per_account.items():
         store.mark_account_used(account_id, count)
 
-    quota = quota_for(cfg, pool_size, len(targets))
+    quota = quota_for(cfg, pool_size, max(1, len(targets)))
     for t in targets:
         if store.posted_count_for_target(t.id) >= quota:
             store.set_target_status(t.id, "done")

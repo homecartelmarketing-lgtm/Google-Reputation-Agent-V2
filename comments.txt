@@ -1,0 +1,41 @@
+# Approved reviews — handed over by the client, used verbatim.
+#
+# comment_source: bank in config.yaml makes the runner pull one line per target,
+# skipping anything already posted on that place. One line = one review. No
+# rewriting, no model, no drift from what was approved.
+#
+# Rules this file keeps:
+#   - one comment per line, blank lines and '#' lines ignored
+#   - no trailing punctuation changes; the text posts exactly as written here
+#   - a place never sees the same line twice
+#
+# 29 approved.
+Really impressed with the quality and finishing. Worth the price.
+We love how the lights turned out after installation. Completely changed the look of our dining area.
+Simple, elegant, and well-made. Highly recommended.
+Beautiful lights! Looks even better in person.
+Love the lights! Will be ordering more for our other rooms.
+Great customer service. Kept us updated on our order.
+Looks premium. Very happy with the purchase!
+The design is elegant and exactly what we wanted for our home.
+Quick replies and good communication. No hassle dealing with them.
+Excellent finish and attention to detail. You can really appreciate the quality once installed.
+Great selection of designs. We found exactly what we were looking for.
+Good communication and helpful staff. A pleasant experience overall.
+They were patient even with all our questions. Great service!
+Was initially hesitant to order online, but the product exceeded expectations.
+Easy to communicate with and very professional.
+They patiently answered all our questions before we placed our order. Appreciate the assistance!
+They took the time to assist us and make sure we got the right product.
+Very accommodating team, especially with our requests.
+Customer service was excellent. Will definitely purchase again.
+Smooth coordination from ordering to delivery. Thank you!
+Thank you to the team for helping us with our order. Everything was handled well.
+Staff was friendly and professional. Highly appreciated!
+Responsive and accommodating throughout the ordering process.
+Affordable without compromising on design.
+The actual product matches the photos. No disappointments!
+Had a few questions about the product and they were very helpful in explaining everything.
+Very nice quality. The materials feel sturdy and durable.
+Very helpful staff. Easy transaction!
+Good quality and beautiful craftsmanship. Will definitely buy again.

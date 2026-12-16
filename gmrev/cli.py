@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import argparse
 import csv
+import subprocess
 import sys
+import time
+from datetime import datetime
 from pathlib import Path
 
 from .accounts import add_account, load_credentials, solve_account, verify_account
@@ -13,8 +16,10 @@ from .config import Config
 from .db import Store, Target
 from .discover import discover
 from .google_login import ChallengeRequired
+from .handoff import handover
 from .llm import LLMError, generate_review
-from .runner import build_plan, run
+from .runner import build_plan, run, run_due
+from .scheduler import describe, plan_schedule, write_schedule
 from .warm import warm_account
 
 
@@ -74,7 +79,9 @@ def cmd_login_all(args, cfg: Config) -> int:
 
 def cmd_verify(args, cfg: Config) -> int:
     store = _store(cfg)
-    targets = store.list_accounts(only_active=not args.all)
+    # An explicit --account must reach a dead row too — that is the whole point
+    # of asking about it by id, and the only way to re-check one profile.
+    targets = store.list_accounts(only_active=not (args.all or args.account))
     if args.account:
         targets = [a for a in targets if a.id in set(args.account)]
     ok = 0
@@ -127,7 +134,7 @@ def cmd_import_targets(args, cfg: Config) -> int:
             if not url:
                 continue
             store.add_target(url, (row.get("comment") or "").strip(),
-                             int(row.get("rating") or 5), (row.get("name") or None))
+                             int(row.get("rating") or 4), (row.get("name") or None))
             n += 1
     print(f"imported {n} target(s)")
     store.close()
@@ -253,6 +260,297 @@ def cmd_solve(args, cfg: Config) -> int:
     store.close()
     print(f"\n{ok}/{len(labels)} signed in")
     return 0 if ok else 1
+
+
+def cmd_login_run(args, cfg: Config) -> int:
+    """Human signs in once; the same window then posts the review on its own.
+
+    Batch mode: pass many labels and the windows come one after another, each
+    with its own proxy row and its own approved comment. This is the onboarding
+    path for a fresh pool — ten accounts in one sitting, no password in the
+    tool, no captcha farming.
+    """
+    cfg.ensure_dirs()
+    store = _store(cfg)
+
+    labels = list(args.label or [])
+    if not labels and args.from_csv:
+        labels = [r["label"] for r in load_credentials(Path(args.from_csv))]
+    if not labels:
+        labels = [a.label for a in store.list_accounts(only_active=False)]
+    if not labels:
+        print("no accounts — pass a label: gmrev login-run acct3", file=sys.stderr)
+        store.close()
+        return 1
+
+    if args.skip_live:
+        keep = []
+        for label in labels:
+            acc = store.get_account_by_label(label)
+            if acc and acc.status == "active":
+                print(f"{label:<14} already active — skipped")
+                continue
+            keep.append(label)
+        labels = keep
+        if not labels:
+            print("every label is already active", file=sys.stderr)
+            store.close()
+            return 0
+
+    minutes = args.minutes if args.minutes is not None else cfg.manual_login_minutes
+    signed = posted = 0
+    results = []
+    try:
+        for i, label in enumerate(labels, 1):
+            print(f"\n=== [{i}/{len(labels)}] {label}")
+            try:
+                r = handover(store, cfg, label,
+                             url=args.url, rating=args.rating,
+                             comment=args.comment or "", name=args.name,
+                             minutes=minutes, post=not args.no_post,
+                             allow_direct=args.allow_direct,
+                             target_id=args.target)
+            except Exception as exc:  # noqa: BLE001 — one bad profile must not sink the batch
+                print(f"  {label}: {exc.__class__.__name__}: {exc}", file=sys.stderr)
+                r = {"label": label, "signed_in": False, "email": None,
+                     "status": "error", "detail": str(exc)}
+            results.append(r)
+            signed += 1 if r["signed_in"] else 0
+            posted += 1 if r["status"] == "posted" else 0
+
+            if i < len(labels) and args.spacing > 0:
+                left = args.spacing
+                print(f"\n  next window in {int(left)}s — close this one if you like")
+                while left > 0:
+                    time.sleep(min(10, left))
+                    left -= 10
+    except KeyboardInterrupt:
+        print("\ninterrupted — finished accounts are saved, rerun to continue")
+    finally:
+        store.close()
+
+    print("")
+    for r in results:
+        mark = "live" if r["signed_in"] else "no session"
+        print(f"  {r['label']:<22} {mark:<11} {r['status']:<16} {r['email'] or '-'}")
+    print(f"{signed}/{len(labels)} signed in, {posted} review(s) posted")
+    return 0 if signed else 1
+
+
+def cmd_schedule(args, cfg: Config) -> int:
+    """Spread the rotation across days. Nothing posts until `run --due`."""
+    cfg.ensure_dirs()
+    store = _store(cfg)
+    try:
+        if args.clear:
+            n = store.clear_schedule(pending_only=not args.all)
+            print(f"cleared {n} row(s)")
+            return 0
+
+        if args.reset:
+            n = 0
+            for j in store.list_schedule(only_pending=False):
+                if j.status in ("failed", "skipped", "cancelled"):
+                    store.set_schedule_status(j.id, "pending", None)
+                    n += 1
+            print(f"reopened {n} row(s) for another attempt")
+            return 0
+
+        if args.list:
+            describe(store)
+            nxt = store.next_schedule_at()
+            print(f"\nnext due: {nxt.replace('T', ' ')[:16] if nxt else '-'}")
+            return 0
+
+        s = cfg.schedule
+        days = args.days or s.days
+        per_day = args.per_day or s.per_day
+        planned = plan_schedule(store, cfg, days=days, per_day=per_day,
+                                seed=args.seed, account_ids=args.account or None)
+        if not planned:
+            return 1
+        print(f"{len(planned)} review(s)  window {days} day(s) x {per_day}/day  "
+              f"hours {s.start_hour:g}-{s.end_hour:g}  "
+              f"gap >= {s.min_gap_minutes:g} min")
+        for line in write_schedule(store, planned):
+            print(line)
+        print("")
+        print(f"queued {len(planned)} row(s). post them with: "
+              f"python -m gmrev run --due")
+    finally:
+        store.close()
+    return 0
+
+
+def cmd_watch(args, cfg: Config) -> int:
+    """The unattended loop: post what is due, sleep, check again."""
+    cfg.ensure_dirs()
+    store = _store(cfg)
+    headless = True if args.headless else (False if args.headed else None)
+    passwords: dict[str, str] = {}
+    if not args.no_relogin:
+        for row in load_credentials(Path(args.accounts_csv)):
+            passwords[row["email"]] = row["password"]
+
+    print(f"watching — interval {args.interval}s, headless={headless}")
+    try:
+        while True:
+            tally = run_due(store, cfg, headless=headless, passwords=passwords)
+            if args.once:
+                break
+            nxt = store.next_schedule_at()
+            wait = float(args.interval)
+            if nxt:
+                try:
+                    gap = (datetime.fromisoformat(nxt) - datetime.now()).total_seconds()
+                    wait = max(30.0, min(wait, gap)) if gap > 0 else 30.0
+                except ValueError:
+                    pass
+            when = f" (next due {nxt.replace('T', ' ')[:16]})" if nxt else " (nothing queued)"
+            print(f"  idle — checking again in {int(wait)}s{when}")
+            time.sleep(wait)
+    except KeyboardInterrupt:
+        print("\nstopped")
+    finally:
+        store.close()
+    return 0
+
+
+def _proxy_url(row) -> str:
+    server = row.server
+    if not row.username and not row.password:
+        return server
+    scheme, sep, host = server.partition("://")
+    if not sep:
+        return f"http://{row.username}:{row.password}@{server}"
+    return f"{scheme}://{row.username}:{row.password}@{host}"
+
+
+def _egress(row, timeout_s: int = 25) -> tuple[bool, str]:
+    """Real request through the proxy. curl when it is on the box (Windows 10+
+    ships it), urllib otherwise. Prints what the exit node says, not what we
+    hoped it would say."""
+    proxy = _proxy_url(row)
+    try:
+        done = subprocess.run(
+            ["curl.exe", "-sS", "-m", str(timeout_s), "-x", proxy,
+             "https://api.ipify.org"],
+            capture_output=True, text=True, timeout=timeout_s + 10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        body = (done.stdout or "").strip()
+        if done.returncode == 0 and body:
+            return True, body[:40]
+        err = (done.stderr or done.stdout or "").strip().splitlines()
+        return False, (err[0] if err else f"curl exit {done.returncode}")[:110]
+    except FileNotFoundError:
+        pass
+    except subprocess.SubprocessError as exc:
+        return False, f"curl: {exc.__class__.__name__}"
+
+    import urllib.error
+    import urllib.request
+
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    try:
+        with opener.open("https://api.ipify.org", timeout=timeout_s) as resp:
+            return True, resp.read().decode("utf-8", "replace").strip()[:40]
+    except (urllib.error.URLError, OSError) as exc:
+        return False, str(exc)[:110]
+
+
+def cmd_preflight(args, cfg: Config) -> int:
+    """Read-only check: is every account row actually ready to post?
+
+    Four things must line up per label — an accounts.csv row, a store row, a
+    profile directory holding a pinned identity, and its own proxies.csv row.
+    Missing any of them is one line of output here instead of a surprise in the
+    middle of a scheduled post.
+    """
+    from .accounts import profile_path
+    from .proxy import load_proxies
+
+    store = _store(cfg)
+    proxies = load_proxies(Path(cfg.proxy_file))
+    csv_rows = {r["label"]: r for r in load_credentials(Path(args.csv))}
+    by_label = {a.label: a for a in store.list_accounts(only_active=False)}
+    # CSV order first, then anything the store knows that the CSV does not —
+    # a profile signed in by hand lives in the store before it lives in the CSV,
+    # and hiding it here would be exactly the surprise this command exists for.
+    labels = list(csv_rows) + [l for l in by_label if l not in csv_rows]
+    if not labels:
+        print(f"nothing to check — {args.csv} is empty and the store has no accounts")
+        store.close()
+        return 1
+    ready = 0
+    print(f"{'label':<14} {'email':<28} {'csv':<6} {'row':<8} {'profile':<9} "
+          f"{'proxy':<11} state")
+    for label in labels:
+        acc = by_label.get(label)
+        prof = profile_path(cfg, label)
+        px = proxies.get(label.lower())
+        csv_email = csv_rows.get(label, {}).get("email", "")
+        store_email = (acc.email or "") if acc else ""
+        # The label keys the profile directory. A CSV row carrying a different
+        # address than the one the profile signed in with is a trap: the next
+        # login would put a second Google account inside the same cookie jar.
+        mismatch = bool(csv_email and store_email
+                        and csv_email.lower() != store_email.lower())
+        has_prof = (prof / "gmrev-id.json").exists()
+        csv_mark = "yes" if label in csv_rows else "MISSING"
+        row_mark = "yes" if acc else "MISSING"
+        prof_mark = "pinned" if has_prof else ("dir" if prof.exists() else "none")
+        px_mark = (px.password.rsplit("_session-", 1)[-1]
+                   if px and "_session-" in px.password else ("row" if px else "NO ROW"))
+        state = "EMAIL MISMATCH" if mismatch else (acc.status if acc else "-")
+        ok = bool(acc and has_prof and px and acc.status == "active" and not mismatch)
+        ready += 1 if ok else 0
+        print(f"{label:<14} {(csv_email or store_email or '-')[:27]:<28} "
+              f"{csv_mark:<6} {row_mark:<8} {prof_mark:<9} {px_mark:<11} {state}")
+    store.close()
+
+    print(f"\n{ready}/{len(labels)} ready to post")
+    if ready < len(labels):
+        missing_csv = [l for l in labels if l not in csv_rows]
+        if missing_csv:
+            print(f"  not in {args.csv}:          {', '.join(missing_csv)}")
+            print("                              (fine for login-run, needed for auto re-login)")
+        print("  no store row / no profile:  python -m gmrev login-run <label>")
+        print("  session dead:               python -m gmrev login-run <label>")
+        print("  proxy NO ROW:               add a proxies.csv line with the same label")
+        print("  re-check sessions:          python -m gmrev verify --all")
+    return 0 if ready == len(labels) else 1
+
+
+def cmd_proxy(args, cfg: Config) -> int:
+    """Show the sticky proxy each profile will use, optionally with a live
+    egress test. One account, one exit IP — this is the command that proves it."""
+    from .proxy import load_proxies
+
+    rows = load_proxies(Path(cfg.proxy_file))
+    if not rows:
+        print(f"no proxy rows in {cfg.proxy_file}", file=sys.stderr)
+        return 1
+    print(f"{len(rows)} row(s)  file={cfg.proxy_file}  use_proxies={cfg.use_proxies}")
+    bad = 0
+    for name, row in sorted(rows.items()):
+        user = (row.username[:8] + "…") if row.username else "-"
+        tag = (row.password.rsplit("_session-", 1)[-1]
+               if "_session-" in row.password else "-")
+        line = f"  {name:<10} {row.server:<32} {user:<10} session={tag:<10}"
+        if args.test:
+            ok, info = _egress(row)
+            bad += 0 if ok else 1
+            line += f"  {'OK' if ok else 'FAIL'}  {info}"
+        print(line)
+    if args.test:
+        print(f"\n{len(rows) - bad}/{len(rows)} proxies answered")
+        return 0 if bad == 0 else 1
+    if not cfg.use_proxies:
+        print("\nuse_proxies: false — profiles run on the host IP. Set it true "
+              "in config.yaml to switch every launch to its row.")
+    return 0
 
 
 def cmd_warm(args, cfg: Config) -> int:
@@ -405,13 +703,20 @@ def cmd_run(args, cfg: Config) -> int:
         for row in load_credentials(Path(args.accounts_csv)):
             passwords[row["email"]] = row["password"]
     try:
-        tally = run(store, cfg,
-                    account_ids=args.account or None,
-                    limit=args.limit,
-                    headless=headless,
-                    keep_open=keep_open,
-                    dry_run=args.dry_run,
-                    passwords=passwords)
+        if args.due:
+            tally = run_due(store, cfg,
+                            headless=headless,
+                            keep_open=keep_open,
+                            dry_run=args.dry_run,
+                            passwords=passwords)
+        else:
+            tally = run(store, cfg,
+                        account_ids=args.account or None,
+                        limit=args.limit,
+                        headless=headless,
+                        keep_open=keep_open,
+                        dry_run=args.dry_run,
+                        passwords=passwords)
     finally:
         store.close()
     if not tally:
@@ -431,6 +736,12 @@ def cmd_status(args, cfg: Config) -> int:
             print(f"  jobs {k:<8} {v}")
     print(f"comment_source={cfg.comment_source}  rotation={cfg.rotation}  "
           f"reviews_per_target={cfg.reviews_per_target or 'all accounts'}")
+    pending = store.list_schedule(only_pending=True)
+    nxt = store.next_schedule_at()
+    print(f"schedule: {len(pending)} pending"
+          + (f", next {nxt.replace('T', ' ')[:16]}" if nxt else "")
+          + f"  window {cfg.schedule.days}d x {cfg.schedule.per_day}/day")
+    print(f"proxies:  {'on' if cfg.use_proxies else 'off'} ({cfg.proxy_file})")
     key = cfg.llm.resolved_key()
     print(f"llm: model={cfg.llm.model} key={'present' if key else 'MISSING'}")
     if not key:
@@ -480,6 +791,33 @@ def build_parser() -> argparse.ArgumentParser:
     so.add_argument("--all", action="store_true")
     so.set_defaults(func=cmd_solve)
 
+    lr = sub.add_parser("login-run", aliases=["handoff"],
+                        help="sign in by hand once, then post automatically in the "
+                             "same window")
+    lr.add_argument("label", nargs="*",
+                    help="account label(s); the profile is created if it is new")
+    lr.add_argument("--url", default=None,
+                    help="place URL (default: next pending target)")
+    lr.add_argument("--target", type=int, default=None,
+                    help="queue target id instead of a URL — no quoting, no paste risk")
+    lr.add_argument("--rating", type=int, default=4, choices=[1, 2, 3, 4, 5])
+    lr.add_argument("--comment", default="",
+                    help='template fallback, spin: "{great|solid}"')
+    lr.add_argument("--name", default=None)
+    lr.add_argument("--minutes", type=float, default=None,
+                    help="how long to wait for the manual sign-in (default: config)")
+    lr.add_argument("--no-post", action="store_true",
+                    help="only capture the session, post nothing")
+    lr.add_argument("--skip-live", action="store_true",
+                    help="skip labels already marked active (resume a batch)")
+    lr.add_argument("--from-csv", default=None,
+                    help="take labels from accounts.csv when none are given")
+    lr.add_argument("--spacing", type=int, default=45,
+                    help="seconds between windows in a batch (default: 45)")
+    lr.add_argument("--allow-direct", action="store_true",
+                    help="open the window on the host IP even without a proxy row")
+    lr.set_defaults(func=cmd_login_run)
+
     wa = sub.add_parser("warm", help="browse normally so Google stops asking for a captcha")
     wa.add_argument("label", nargs="*", help="account labels (default: all)")
     wa.add_argument("--minutes", type=float, default=8.0)
@@ -511,6 +849,17 @@ def build_parser() -> argparse.ArgumentParser:
                      help="mint a new identity (only for a profile with no history)")
     idp.set_defaults(func=cmd_identity)
 
+    pr = sub.add_parser("preflight",
+                        help="is every account row ready (row + profile + proxy + live)?")
+    pr.add_argument("--csv", default="accounts.csv")
+    pr.set_defaults(func=cmd_preflight)
+
+    px = sub.add_parser("proxy",
+                        help="show each profile's sticky proxy, with an egress test")
+    px.add_argument("--test", action="store_true",
+                    help="make a real request through every row and print the exit IP")
+    px.set_defaults(func=cmd_proxy)
+
     ul = sub.add_parser("unlock", help="free a profile held open by a dead run")
     ul.add_argument("label", nargs="*")
     ul.set_defaults(func=cmd_unlock)
@@ -527,7 +876,7 @@ def build_parser() -> argparse.ArgumentParser:
     t = sub.add_parser("add-target", help="queue a place; comment optional when comment_source: llm")
     t.add_argument("url")
     t.add_argument("--comment", default="", help='template/fallback, spin: "{great|solid}"')
-    t.add_argument("--rating", type=int, default=5, choices=[1, 2, 3, 4, 5])
+    t.add_argument("--rating", type=int, default=4, choices=[1, 2, 3, 4, 5])
     t.add_argument("--name", default=None)
     t.set_defaults(func=cmd_add_target)
 
@@ -542,6 +891,30 @@ def build_parser() -> argparse.ArgumentParser:
     pl = sub.add_parser("plan", help="show the account->target rotation without running it")
     pl.add_argument("--limit", type=int, default=None)
     pl.set_defaults(func=cmd_plan)
+
+    sc = sub.add_parser("schedule",
+                        help="spread the rotation over random days/times; run --due posts it")
+    sc.add_argument("--days", type=int, default=None, help="window to fill (default: config)")
+    sc.add_argument("--per-day", type=int, default=None,
+                    help="reviews per day at most (default: config)")
+    sc.add_argument("--seed", type=int, default=None, help="reproduce a layout")
+    sc.add_argument("--account", type=int, action="append",
+                    help="limit to account id(s)")
+    sc.add_argument("--list", action="store_true", help="print the queue")
+    sc.add_argument("--clear", action="store_true", help="delete pending rows")
+    sc.add_argument("--all", action="store_true", help="with --clear: delete posted rows too")
+    sc.add_argument("--reset", action="store_true",
+                    help="reopen failed/skipped rows for another attempt")
+    sc.set_defaults(func=cmd_schedule)
+
+    w = sub.add_parser("watch", help="unattended loop: post what is due, sleep, repeat")
+    w.add_argument("--interval", type=int, default=300, help="seconds between sweeps")
+    w.add_argument("--once", action="store_true", help="single sweep then exit")
+    w.add_argument("--headless", action="store_true")
+    w.add_argument("--headed", action="store_true")
+    w.add_argument("--accounts-csv", default="accounts.csv")
+    w.add_argument("--no-relogin", action="store_true")
+    w.set_defaults(func=cmd_watch)
 
     dc = sub.add_parser("discover", help="read-only Maps sweep for candidate places")
     dc.add_argument("query", help='e.g. "coffee shop near me"')
@@ -569,6 +942,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--accounts-csv", default="accounts.csv",
                    help="credentials used for automatic re-login")
     r.add_argument("--no-relogin", action="store_true", help="never re-authenticate mid-run")
+    r.add_argument("--due", action="store_true",
+                   help="post only what the schedule says is due right now")
     r.set_defaults(func=cmd_run)
 
     sub.add_parser("status").set_defaults(func=cmd_status)

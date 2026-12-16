@@ -196,13 +196,17 @@ def classify(page: Page, ctx: BrowserContext) -> State:
 def auto_login(page: Page, ctx: BrowserContext, email: str, password: str,
                timeout_s: int = 120, out=print,
                allow_challenge: bool = False, solver=None,
-               max_captcha_attempts: int = 2) -> LoginResult:
+               max_captcha_attempts: int = 2,
+               click_captcha: bool = True) -> LoginResult:
     """Drive the sign-in flow. Returns only when a SID cookie lands.
 
     allow_challenge=True  -> a phone/TOTP prompt is treated as recoverable:
                              the caller keeps the window open for a human.
     solver                -> a gmrev.captcha.Solver. When present, a captcha is
                              handed to the API before the human path is used.
+    click_captcha         -> try a real mouse click on the reCAPTCHA checkbox
+                             before spending solver credit. Free, and it is the
+                             only step Google accepts without an image grid.
     """
     start = time.time()
     deadline = start + timeout_s

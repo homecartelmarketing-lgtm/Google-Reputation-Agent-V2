@@ -75,6 +75,18 @@ class CaptchaSettings:
 
 
 @dataclass
+class ScheduleSettings:
+    """How a batch is spread over the calendar. Local wall-clock hours."""
+
+    days: int = 14                 # window to fill
+    per_day: int = 2               # reviews per day at most
+    start_hour: float = 9.0        # first allowed hour of the day
+    end_hour: float = 22.0         # last allowed hour of the day
+    min_gap_minutes: float = 45.0  # never two reviews closer than this
+    first_in_minutes: float = 90.0  # earliest slot, measured from now
+
+
+@dataclass
 class Config:
     db_path: Path
     profiles_dir: Path
@@ -88,6 +100,8 @@ class Config:
     reviews_per_target: int = 0
     one_review_per_account_per_run: bool = True
     comment_source: str = "llm"
+    comment_bank_path: Path = Path("comments.txt")
+    default_rating: int = 4
 
     delay_between_accounts: tuple[float, float] = (20, 55)
     delay_between_reviews: tuple[float, float] = (25, 70)
@@ -100,6 +114,7 @@ class Config:
     element_timeout_ms: int = 20000
     post_verify_timeout_ms: int = 25000
     login_wait_seconds: int = 300
+    manual_login_minutes: float = 15.0
     screenshot_on_failure: bool = True
 
     use_proxies: bool = False
@@ -112,6 +127,7 @@ class Config:
 
     captcha: CaptchaSettings = field(default_factory=CaptchaSettings)
     llm: LLMSettings = field(default_factory=LLMSettings)
+    schedule: ScheduleSettings = field(default_factory=ScheduleSettings)
     raw: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -156,6 +172,16 @@ class Config:
             avoid_window=int(llm_raw.get("avoid_window", 40)),
         )
 
+        sched_raw = data.get("schedule") or {}
+        schedule = ScheduleSettings(
+            days=int(sched_raw.get("days", 14)),
+            per_day=int(sched_raw.get("per_day", 2)),
+            start_hour=float(sched_raw.get("start_hour", 9.0)),
+            end_hour=float(sched_raw.get("end_hour", 22.0)),
+            min_gap_minutes=float(sched_raw.get("min_gap_minutes", 45.0)),
+            first_in_minutes=float(sched_raw.get("first_in_minutes", 90.0)),
+        )
+
         captcha_raw = data.get("captcha") or {}
         captcha = CaptchaSettings(
             enabled=bool(captcha_raw.get("enabled", False)),
@@ -184,6 +210,8 @@ class Config:
             reviews_per_target=int(data.get("reviews_per_target", 0)),
             one_review_per_account_per_run=bool(data.get("one_review_per_account_per_run", True)),
             comment_source=str(data.get("comment_source", "llm")).lower(),
+            comment_bank_path=resolve("comment_bank_file", "comments.txt"),
+            default_rating=int(data.get("default_rating", 4)),
             delay_between_accounts=pair("delay_between_accounts", (20, 55)),
             delay_between_reviews=pair("delay_between_reviews", (25, 70)),
             pre_submit_pause=pair("pre_submit_pause", (2.5, 6.0)),
@@ -195,6 +223,7 @@ class Config:
             element_timeout_ms=int(data.get("element_timeout_ms", 20000)),
             post_verify_timeout_ms=int(data.get("post_verify_timeout_ms", 25000)),
             login_wait_seconds=int(data.get("login_wait_seconds", 300)),
+            manual_login_minutes=float(data.get("manual_login_minutes", 15.0)),
             screenshot_on_failure=bool(data.get("screenshot_on_failure", True)),
             use_proxies=bool(data.get("use_proxies", False)),
             proxy_file=str(data.get("proxy_file", "proxies.csv")),
@@ -203,6 +232,7 @@ class Config:
             bootstrap_skip_live=bool(data.get("bootstrap_skip_live", True)),
             captcha=captcha,
             llm=llm,
+            schedule=schedule,
             raw=data,
         )
 

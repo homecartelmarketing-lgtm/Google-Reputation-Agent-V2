@@ -89,3 +89,27 @@ def proxy_for(cfg: Config, profile_name: str) -> dict | None:
         return None
     row = rows.get(profile_name.lower())
     return row.as_playwright() if row else None
+
+
+def describe_proxy(cfg: Config, profile_name: str) -> str:
+    """One line naming the exit this profile will leave by.
+
+    Printed before a window opens, because "is the proxy on?" must never be a
+    guess. A typo in the label silently runs direct, and a direct sign-in welds
+    the account to the host IP — that is a leak worth seeing out loud.
+    """
+    if not cfg.use_proxies:
+        return "proxy: OFF (use_proxies: false) — host IP"
+
+    rows = load_proxies(Path(cfg.proxy_file))
+    if not rows:
+        return f"proxy: use_proxies is on but {cfg.proxy_file} is empty — host IP"
+
+    row = rows.get(profile_name.lower())
+    if not row:
+        return (f"proxy: NO ROW for '{profile_name}' in {cfg.proxy_file} — "
+                f"host IP (add a row or fix the label)")
+    tag = (row.password.rsplit("_session-", 1)[-1]
+           if "_session-" in row.password else "-")
+    host = row.server.split("://", 1)[-1]
+    return f"proxy: {host}  session={tag}"
