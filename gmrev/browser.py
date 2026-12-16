@@ -13,6 +13,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
+from urllib.parse import urlparse
 
 from playwright.sync_api import (
     BrowserContext,
@@ -67,7 +68,7 @@ class SessionExpired(RuntimeError):
 def profile_holders(profile_dir: Path) -> list[int]:
     if sys.platform != "win32":
         return []
-    needle = str(Path(profile_dir)).lower()
+    needle = str(Path(profile_dir).resolve()).lower()
     script = ("Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
               "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress")
     try:
@@ -107,7 +108,7 @@ def reclaim_profile(profile_dir: Path, wait_s: float = 4.0) -> int:
         return 0
     for pid in pids:
         try:
-            subprocess.run(["taskkill", "/F", "/PID", str(pid)],
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
                            capture_output=True, timeout=20,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.SubprocessError):
@@ -118,6 +119,29 @@ def reclaim_profile(profile_dir: Path, wait_s: float = 4.0) -> int:
             return len(pids)
         time.sleep(0.4)
     return len(pids)
+
+
+def _is_proxy_error(exc: PWError) -> bool:
+    """True only for actual proxy failures, not `--proxy-server=` echoed in logs."""
+    text = str(exc).lower()
+    head = text.split("browser logs:", 1)[0].split("call log:", 1)[0]
+    return (
+        "proxy" in head
+        or "err_proxy" in text
+        or "err_tunnel_connection_failed" in text
+        or "invalid proxy" in text
+        or "proxy authentication" in text
+    )
+
+
+def _is_profile_locked(exc: PWError, profile_dir: Path) -> bool:
+    text = str(exc).lower()
+    return (
+        "existing browser session" in text
+        or "already in use" in text
+        or "exitcode=21" in text
+        or bool(profile_holders(profile_dir))
+    )
 
 
 @contextmanager
@@ -155,20 +179,19 @@ def browser_context(cfg: Config, profile_dir: Path,
         try:
             ctx = p.chromium.launch_persistent_context(**launch_kwargs)
         except PWError as exc:
-            text = str(exc).lower()
-            # A dead proxy must not fall through to a direct connection — that
-            # is exactly the leak the proxy exists to prevent.
-            if "proxy" in text:
-                raise SessionExpired(f"proxy refused for {profile_dir.name}: {exc}") from None
-
-            # Orphaned Chrome from a killed run still holds the profile. Kill
-            # its tree and try once more; the retry is the whole fix.
-            if "existing browser session" in text or "already in use" in text:
+            # Orphaned Chrome from a killed run still holds the profile. Check
+            # lock before proxy because Playwright echoes `--proxy-server=`
+            # in Browser logs on every launch failure.
+            if _is_profile_locked(exc, profile_dir):
                 killed = reclaim_profile(profile_dir)
                 if killed:
                     try:
                         ctx = p.chromium.launch_persistent_context(**launch_kwargs)
                     except PWError as retry_exc:
+                        if _is_proxy_error(retry_exc):
+                            raise SessionExpired(
+                                f"proxy refused for {profile_dir.name}: {retry_exc}"
+                            ) from None
                         raise SessionExpired(
                             f"profile {profile_dir.name} still locked after "
                             f"reclaiming {killed} process(es): {retry_exc}"
@@ -179,6 +202,10 @@ def browser_context(cfg: Config, profile_dir: Path,
                         f"that this tool cannot identify — close it or run "
                         f"`gmrev unlock {profile_dir.name}`"
                     ) from None
+            # A dead proxy must not fall through to a direct connection — that
+            # is exactly the leak the proxy exists to prevent.
+            elif _is_proxy_error(exc):
+                raise SessionExpired(f"proxy refused for {profile_dir.name}: {exc}") from None
             # Fall back to bundled chromium when the channel isn't installed.
             elif "channel" in launch_kwargs:
                 launch_kwargs.pop("channel")
@@ -192,6 +219,14 @@ def browser_context(cfg: Config, profile_dir: Path,
             page = ctx.pages[0] if ctx.pages else ctx.new_page()
             page.set_default_timeout(cfg.element_timeout_ms)
             page.set_default_navigation_timeout(cfg.nav_timeout_ms)
+            # Prime Chrome's NetworkService HttpAuthCache once so cold navigations
+            # to Google Maps don't fail with HTTP 407 before auth attaches.
+            if proxy and proxy.get("username"):
+                try:
+                    page.goto("https://api.ipify.org", wait_until="domcontentloaded",
+                              timeout=12000)
+                except (PWTimeout, PWError):
+                    pass
             yield ctx
         finally:
             try:
@@ -217,14 +252,25 @@ def is_signed_in(ctx: BrowserContext) -> bool:
 def session_valid(ctx: BrowserContext, page: Page, nav_timeout_ms: int = 45000) -> bool:
     """Definitive check: typed a Google account URL and see whether we're
     bounced to the account chooser. 'Signed out' in the chooser means the
-    cookie survived but the session did not."""
+    cookie survived but the session did not.
+
+    The redirect target is the tell. A live session stays on
+    myaccount.google.com; a revoked one is punted to the marketing page
+    (google.com/account/about) or the sign-in wall, with the SID cookies still
+    sitting in the jar. Reading the 'Signed out' string alone is not enough —
+    that page renders variants that never carry it.
+    """
     try:
         page.goto("https://myaccount.google.com/", wait_until="domcontentloaded",
                   timeout=nav_timeout_ms)
         page.wait_for_timeout(1500)
     except PWTimeout:
         pass
-    if "accounts.google.com" in page.url:
+    url = page.url or ""
+    if "accounts.google.com" in url:
+        return False
+    host = urlparse(url).netloc.lower()
+    if not host.endswith("myaccount.google.com"):
         return False
     try:
         text = page.locator("body").inner_text(timeout=3000)

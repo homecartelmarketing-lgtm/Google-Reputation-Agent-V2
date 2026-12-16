@@ -150,7 +150,8 @@ def add_account(store: Store, cfg: Config, label: str,
             auto_login(page, ctx, email or "", password,
                        timeout_s=cfg.login_wait_seconds, out=out,
                        solver=make_solver(cfg.captcha),
-                       max_captcha_attempts=cfg.captcha.max_attempts)
+                       max_captcha_attempts=cfg.captcha.max_attempts,
+                       click_captcha=cfg.captcha.click_checkbox)
         except ChallengeRequired as exc:
             out(f"  challenge: {exc}")
             if not allow_challenge:
@@ -194,7 +195,8 @@ def relogin(store: Store, cfg: Config, account: Account, password: str,
         try:
             auto_login(page, ctx, account.email or "", password,
                        timeout_s=min(cfg.login_wait_seconds, 120),
-                       out=out, allow_challenge=False)
+                       out=out, allow_challenge=False,
+                       click_captcha=cfg.captcha.click_checkbox)
         except ChallengeRequired:
             raise
         except LoginError as exc:
@@ -287,7 +289,8 @@ def solve_account(store: Store, cfg: Config, account: Account,
                                timeout_s=max(30, min(180, int(deadline - time.time()))),
                                out=out, allow_challenge=True,
                                solver=solver,
-                               max_captcha_attempts=cfg.captcha.max_attempts)
+                               max_captcha_attempts=cfg.captcha.max_attempts,
+                               click_captcha=cfg.captcha.click_checkbox)
                     break
                 except ChallengeRequired as exc:
                     challenge = str(exc)

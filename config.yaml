@@ -21,10 +21,25 @@ reviews_per_target: 0
 # One post per account per run, then hand off to the next account.
 one_review_per_account_per_run: true
 
+# ---------------------------------------------------------------- schedule
+# Spread the pool across the calendar instead of firing it in one burst.
+# `gmrev schedule` writes rows; `gmrev run --due` (or `gmrev watch`) posts them.
+schedule:
+  days: 14                    # window to fill
+  per_day: 2                  # reviews per day at most
+  start_hour: 9               # local wall clock, first allowed hour
+  end_hour: 22                # last allowed hour
+  min_gap_minutes: 45         # never two reviews closer than this
+  first_in_minutes: 90        # earliest slot, measured from right now
+
+default_rating: 4             # every queued target defaults to 4 stars
+
 # ---------------------------------------------------------------- comment source
-comment_source: llm             # llm | template
+comment_source: bank            # bank | llm | template
+                                # bank     = approved lines from comments.txt, verbatim
                                 # template = use targets.comment as written
                                 # llm      = call the model per post, template is the fallback
+comment_bank_file: comments.txt # one approved review per line; '#' lines ignored
 
 llm:
   base_url: https://dashscope-intl.aliyuncs.com/compatible-mode/v1
@@ -59,12 +74,13 @@ element_timeout_ms: 20000
 post_verify_timeout_ms: 25000
 
 login_wait_seconds: 300
+manual_login_minutes: 15         # login-run: how long the window waits for you
 screenshot_on_failure: true
 
 # ---------------------------------------------------------------- proxies
 # One IP carrying every sign-in links the accounts to each other. Put a sticky
 # proxy per account in proxies.csv and switch this on.
-use_proxies: false
+use_proxies: true
 proxy_file: proxies.csv
 
 # ---------------------------------------------------------------- bootstrap

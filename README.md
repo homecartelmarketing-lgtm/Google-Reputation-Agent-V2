@@ -50,6 +50,163 @@ run       ──► for each step in the plan:
 Per step, exactly one profile is resident. Account A's cookies are never on
 screen while B is posting.
 
+## Sign in by hand once, then it posts by itself
+
+The cheapest way past Google's captcha is to not be a robot for thirty seconds.
+`login-run` opens the profile in a real window, waits for you to sign in with
+whatever password, 2FA or captcha Google asks for, and then — same window, same
+process, no second launch — reads back the address, saves the profile, opens the
+place and posts the review on its own.
+
+```bash
+python -m gmrev login-run acct3 --url "https://www.google.com/maps/place/..." --rating 5
+python -m gmrev login-run acct4 acct5          # one window each, next pending target
+python -m gmrev login-run acct3 --no-post      # just capture the session
+```
+
+```
+=== acct3
+  ┌──────────────────────────────────────────────────────────────┐
+  │  A BROWSER WINDOW IS OPEN — SIGN IN BY HAND, ONCE            │
+  └──────────────────────────────────────────────────────────────┘
+  1. Switch to the Chromium window.
+  2. Sign in with the Google account you want this profile to be.
+  3. Stop as soon as you see the account is signed in.
+
+  the moment the session cookie lands, this process takes over…
+  session saved -> profiles/acct3
+  body (llm, 47 words): …
+  posted + rated 5* on target #1
+```
+
+How it knows you finished: it fingerprints the auth cookies (`SID`,
+`__Secure-1PSID`, …) before the wait and polls them. A completed sign-in
+rewrites them; a stale jar from a revoked session does not move on its own. On
+the change it does the definitive `myaccount.google.com` read, then takes over.
+A stale SID never lets it skip the window — that check is what
+`verify` reports on.
+
+Why this beats a solver for a new account: a human typing a password into a
+browser with history, at a human cadence, is the signal Google is looking for.
+The captcha usually does not even appear. And the profile that results is
+durable — after this one window, every later `run` is fully headless.
+
+After a few of these, the pool is populated:
+
+```bash
+python -m gmrev list-accounts          # all active, one profile each
+python -m gmrev run --headed --limit 2 # rotate them, no windows to touch
+```
+
+## Approved comments — the bank
+
+Client-approved text posts verbatim. No model, no paraphrase, no drift.
+
+```yaml
+comment_source: bank            # bank | llm | template
+comment_bank_file: comments.txt
+```
+
+`comments.txt` is one approved review per line; `#` lines are notes and are
+skipped. The runner takes one line per place and **never reuses a line on the
+same place** — every posted body is already recorded in the `bodies` table, so
+the check is a set difference against that target's history and survives
+restarts. A place that has burned through all 29 lines gets no review rather
+than a duplicate; a repeated body across two accounts on one listing is the
+loudest fingerprint there is.
+
+```
+    bank: 28/29 unused for target #2
+    body (bank, 14 words): Had a few questions about the product and they were very helpful…
+```
+
+The star rating still comes from the target row (`add-target --rating 5`), not
+from the text — the bank holds wording, the queue holds the score.
+
+To add an approved comment, append the line and re-run. Nothing else to touch.
+
+## Ten accounts, one sitting, then the calendar does the rest
+
+The onboarding order that works, in full:
+
+```bash
+# 1. labels first — one per account, matching a proxies.csv row each
+#    acct1..acct10 already have rows in proxies.csv
+
+# 2. sign each one in by hand, one window after another
+python -m gmrev login-run acct1 acct2 acct3 acct4 acct5 acct6 acct7 acct8 acct9 acct10 \
+    --from-csv accounts.csv --spacing 45 --no-post
+
+#    --no-post      only capture the session, post nothing yet
+#    --spacing 45   seconds between windows
+#    --skip-live    on a rerun, skip accounts already active (resume a batch)
+
+# 3. prove the pool
+python -m gmrev proxy --test      # every row answers with its own exit IP
+python -m gmrev verify --all      # want N/N live
+
+# 4. queue the places at 4 stars
+python -m gmrev add-target "<maps url>" --name "Home Cartel" --rating 4
+
+# 5. lay the reviews out across random days and times
+python -m gmrev schedule --days 14 --per-day 2
+
+# 6. either post what is due now, or leave a loop running
+python -m gmrev run --due
+python -m gmrev watch --interval 300
+```
+
+Each account keeps its own profile directory, its own `proxies.csv` row (one
+sticky PH residential session), its own approved comment line, and its own
+scheduled minute. Nothing is shared between two accounts except the target.
+
+## Schedule — random days, random times
+
+`schedule` turns the rotation plan into rows of `schedule(account, target,
+run_at)` and opens no browser. `run --due` posts whatever has come due;
+`watch` does that on a loop.
+
+```yaml
+schedule:
+  days: 14                # window to fill
+  per_day: 2              # reviews per day at most
+  start_hour: 9           # local wall clock
+  end_hour: 22
+  min_gap_minutes: 45     # never two reviews closer than this
+  first_in_minutes: 90    # earliest slot, measured from now
+```
+
+How the slots are built, so the pattern is knowable rather than magic: each day
+is cut into `per_day` equal bands and one random moment is taken from the middle
+76% of each band. Two rows therefore never land in the same hour, the minutes
+and hours do not line up, and a short plan is spread across the whole window
+rather than clustering on day one.
+
+```
+$ python -m gmrev schedule --days 14 --per-day 2
+1 review(s)  window 14 day(s) x 2/day  hours 9-22  gap >= 45 min
+    1  Wed 16 Dec  15:11  acct1   -> #2 4*  Home Cartel
+    2  Thu 17 Dec  10:42  acct2   -> #2 4*  Home Cartel
+    3  Thu 17 Dec  20:18  acct3   -> #2 4*  Home Cartel
+```
+
+- `--seed N` reproduces a layout exactly; omit it for a fresh random one
+- `--list` prints the queue with status, `--clear` drops pending rows
+- `--reset` reopens `failed` / `skipped` / `cancelled` rows for another attempt
+- a row whose account went dead is cancelled on the next sweep, never retried
+  silently — an unattended loop must not leave a row that wakes up forever
+- `run --due` respects every existing rail: cooldown, caps, unknown-post
+  handling, one post per account per sweep
+
+For a machine that stays on, one line is the whole scheduler:
+
+```powershell
+python -m gmrev watch --interval 300
+```
+
+Or hand it to Windows Task Scheduler with `run --due --headless` every 15
+minutes, which survives reboots and needs no console.
+
 ## Commands
 
 | command | what it does |
@@ -57,11 +214,14 @@ screen while B is posting.
 | `init` | creates db, `profiles/`, `artifacts/` |
 | `login-all [--csv accounts.csv] [--strict]` | signs every row into its own profile |
 | `add-account <label> --email E --password P [--fresh] [--wipe] [--manual]` | one account; `--fresh` clears cookies and keeps history, `--wipe` deletes the profile |
+| `login-run [label...] [--target ID] [--url U] [--rating N] [--minutes N] [--no-post] [--skip-live] [--spacing S] [--allow-direct]` | you sign in by hand in the open window; it then posts automatically in the same window |
 | `solve [label...] [--minutes N]` | open a profile headed and wait for a human to clear a captcha |
 | `warm [label...] [--minutes N]` | browse the profile normally so Google stops serving a captcha |
 | `bootstrap [--dry-run] [--spacing S] [--minutes N]` | warm + sign in + verify a whole `accounts.csv`, spaced out |
 | `identity [label...] [--repin]` | print each profile's pinned fingerprint |
 | `unlock [label...]` | kill an orphaned Chrome tree still holding a profile |
+| `preflight [--csv accounts.csv]` | one line per account: CSV row, store row, pinned profile, proxy row, state |
+| `proxy [--test]` | the sticky proxy for each profile; `--test` prints each real exit IP |
 | `captcha --check` / `captcha --label L --url U` | solver status, or solve one page on demand |
 | `verify [--all]` | reads `myaccount.google.com` — the real session test |
 | `list-accounts` | id, label, status, posted count, last use |
@@ -70,7 +230,9 @@ screen while B is posting.
 | `import-targets <csv>` | bulk queue: `url,name,rating,comment` |
 | `plan` | prints the account→target rotation, posts nothing |
 | `gen [--name] [--rating] [-n 3]` | previews generated bodies, no browser |
-| `run [--limit N] [--headed] [--dry-run] [--keep-open]` | posts the plan |
+| `run [--limit N] [--headed] [--dry-run] [--keep-open] [--due]` | posts the plan; `--due` posts only schedule rows that are due |
+| `schedule [--days N] [--per-day N] [--seed S] [--account ID] [--list] [--clear] [--reset]` | spreads the rotation over random days/times |
+| `watch [--interval S] [--once]` | unattended loop: post what is due, sleep, check again |
 | `status` | counts + whether the API key resolved |
 | `reset-failed` | clears failed jobs, reopens targets |
 
@@ -176,7 +338,21 @@ proxy_file: proxies.csv
 ```
 
 Sticky per account, resolved from the profile directory name, so warming,
-signing in, reviewing and verifying all use the same exit. A label with no row
+signing in, reviewing and verifying all leave by the same exit.
+
+With `use_proxies: true`, every browser launch prints the exit it will use
+before the window opens, and a label with **no row is refused** rather than
+quietly falling back to the host IP:
+
+```
+=== [1/3] acct1
+  proxy: resi.proxyon.io:1111  session=777s43th
+=== [2/3] acct
+  refused: no proxies.csv row for 'acct' and use_proxies is on
+```
+
+`login-run ... --allow-direct` overrides that on purpose; there is no other path
+to a direct sign-in while proxies are enabled. use the same exit. A label with no row
 runs direct — one proxy down never silently falls back to the host IP, it raises
 `proxy refused for <label>` instead.
 
@@ -352,6 +528,7 @@ config.yaml           pacing, rails, rotation, llm, captcha, bootstrap
 .env                  API key + model
 accounts.csv          label,email,password for auto sign-in
 proxies.csv           label,server,username,password (optional, sticky per account)
+comments.txt          approved reviews, one per line (comment_source: bank)
 gmrev/config.py       config load, .env reader
 gmrev/browser.py      persistent profile launch, stealth init, session validity
 gmrev/fingerprint.py  one pinned identity per profile (UA, GPU, viewport, cores)
@@ -361,6 +538,8 @@ gmrev/bootstrap.py    warm -> sign in -> verify, spaced and resumable
 gmrev/captcha.py      solver client (2captcha / capsolver) + token injection
 gmrev/google_login.py credential sign-in state machine
 gmrev/accounts.py     login-all / add-account / relogin / verify
+gmrev/handoff.py      login-run: human signs in once, then the post is automatic
+gmrev/scheduler.py    random days/times -> schedule rows; run --due / watch
 gmrev/discover.py     read-only Maps place sweep
 gmrev/db.py           sqlite: accounts, targets, jobs, bodies
 gmrev/selectors.py    every DOM hook, one block
